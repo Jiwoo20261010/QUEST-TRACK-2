@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <title>딸기 모으기 게임</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #1a1a2e;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      font-family: 'Courier New', monospace;
+    }
+    #ui {
+      color: #fff;
+      font-size: 18px;
+      margin-bottom: 8px;
+      display: flex;
+      gap: 32px;
+    }
+    canvas {
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      border: 3px solid #444;
+    }
+    #msg {
+      color: #ffd700;
+      font-size: 22px;
+      margin-top: 10px;
+      height: 28px;
+    }
+    #hint {
+      color: #aaa;
+      font-size: 13px;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <span>🍓 딸기: <span id="scoreEl">0</span> / 10</span>
+    <span>❤️ 목숨: <span id="livesEl">3</span></span>
+  </div>
+  <canvas id="canvas" width="480" height="320"></canvas>
+  <div id="msg"></div>
+  <div id="hint">← → 이동 &nbsp;|&nbsp; 스페이스/↑ 점프 (2단 점프 가능) &nbsp;|&nbsp; R 재시작</div>
+
+<script>
+// ── 캔버스 & 컨텍스트 ──────────────────────────────────────────────
+const canvas = document.getElementById('canvas');
+const ctx    = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;   // nearest-neighbor
+
+// ── 이미지 로더 ──────────────────────────────────────────────────
+function loadImg(src) {
+  const img = new Image();
+  img.src = src;
+  return img;
+}
+
+// 1. 이미지 (assets/images/)
+const IMG = {
+  bg:          loadImg('assets/images/blue-pattern-background.png'),
+  terrain:     loadImg('assets/images/terrain-tileset.png'),
+  idle:        loadImg('assets/images/ninja-frog_idle.png'),
+  run:         loadImg('assets/images/ninja-frog_run.png'),
+  jump:        loadImg('assets/images/ninja-frog_jump.png'),
+  dblJump:     loadImg('assets/images/ninja-frog_double-jump.png'),
+  fall:        loadImg('assets/images/ninja-frog_fall.png'),
+  hit:         loadImg('assets/images/ninja-frog_hit.png'),
+  strawberry:  loadImg('assets/images/strawberry_spin.png'),
+};
+
+// 2. 소리 (assets/sounds/)
+function mkAudio(src, loop=false, vol=0.5) {
+  const a = new Audio(src);
+  a.loop  = loop;
+  a.volume = vol;
+  return a;
+}
+const SFX = {
+  jump:    mkAudio('assets/sounds/jump.wav',       false, 0.6),
+  fall:    mkAudio('assets/sounds/falling.wav',    false, 0.5),
+  coin:    mkAudio('assets/sounds/coin.wav',       false, 0.7),
+  coinDbl: mkAudio('assets/sounds/coin-double.wav',false, 0.7),
+  bgm:     mkAudio('assets/sounds/stage-1.ogg',   true,  0.4),
+};
+function playSfx(sfx) {
+  sfx.currentTime = 0;
+  sfx.play().catch(()=>{});
+}
+
+// ── 타일 상수 ───────────────────────────────────────────────────
+const TILE   = 16;   // 원본 타일 크기 (px)
+const SCALE  = 2;    // 화면 배율
+const TS     = TILE * SCALE;  // 화면 타일 크기 = 32px
+
+// 타일셋에서 쓸 타일 행·열 (0-based)
+// terrain-tileset.png: 352×176, 22열 × 11행
+const T_TOP   = { tx:0, ty:0 };  // 맨 위 흙 블록
+const T_MID   = { tx:0, ty:1 };  // 중간 흙 블록
+
+// ── 맵 (0=빈 공간, 1=지형 위, 2=지형 중간) ─────────────────────
+// 가로 15칸 × 세로 10칸  (480×320)
+const MAP = [
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,1,1,0,0,0,0,1,1,1,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,1,1,1,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [1,1,1,1,0,0,0,0,0,0,1,1,1,1,1],
+  [1,1,1,1,0,0,0,0,0,0,1,1,1,1,1],
+];
+
+// 중간 흙으로 채울 행
+const MAP_FILL_BELOW = true;
+
+const COLS = MAP[0].length;
+const ROWS = MAP.length;
+
+// 충돌 판정용: 화면 좌표 → 타일 타입 반환
+function tileAt(px, py) {
+  const col = Math.floor(px / TS);
+  const row = Math.floor(py / TS);
+  if (col < 0 || col >= COLS || row < 0 || row >= ROWS) return 0;
+  return MAP[row][col];
+}
+
+// 타일이 솔리드(착지 가능)인지
+function isSolid(t) { return t === 1 || t === 2; }
+
+// ── 딸기 위치 (타일 위) ────────────────────────────────────────
+const STRAWBERRY_TILES = [
+  {col:1,  row:7}, {col:4,  row:7}, {col:7,  row:7},
+  {col:12, row:7}, {col:3,  row:2}, {col:10, row:2},
+  {col:11, row:2}, {col:6,  row:4}, {col:7,  row:4},
+  {col:14, row:7},
+];
+
+// ── 애니메이션 헬퍼 ──────────────────────────────────────────
+function Anim(img, frameW, frameH, fps, totalFrames) {
+  return { img, frameW, frameH, fps, totalFrames, timer: 0, frame: 0 };
+}
+function updateAnim(a, dt) {
+  a.timer += dt;
+  const interval = 1 / a.fps;
+  while (a.timer >= interval) {
+    a.timer -= interval;
+    a.frame = (a.frame + 1) % a.totalFrames;
+  }
+}
+function drawAnim(a, ctx, x, y, w, h, flipX=false) {
+  ctx.save();
+  if (flipX) {
+    ctx.translate(x + w, y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(a.img, a.frame * a.frameW, 0, a.frameW, a.frameH, 0, 0, w, h);
+  } else {
+    ctx.drawImage(a.img, a.frame * a.frameW, 0, a.frameW, a.frameH, x, y, w, h);
+  }
+  ctx.restore();
+}
+
+// ── 플레이어 ────────────────────────────────────────────────────
+const PLAYER_W = 32;
+const PLAYER_H = 32;
+const GRAVITY  = 1800;   // px/s²
+const MOVE_SPD = 180;    // px/s
+const JUMP_V   = -560;   // px/s (1단 점프)
+const DBL_JUMP_V = -500; // 2단 점프
+
+function makePlayer() {
+  return {
+    x: 1 * TS, y: 6 * TS,
+    vx: 0, vy: 0,
+    onGround: false,
+    jumpsLeft: 2,         // 최대 2번 점프
+    facing: 1,            // 1=오른쪽, -1=왼쪽
+    state: 'idle',        // idle|run|jump|dblJump|fall|hit
+    hitTimer: 0,          // 피격 무적 시간
+    anims: {
+      idle:    Anim(IMG.idle,    32, 32, 20, 11),
+      run:     Anim(IMG.run,     32, 32, 20, 12),
+      jump:    Anim(IMG.jump,    32, 32, 20,  1),
+      dblJump: Anim(IMG.dblJump, 32, 32, 20,  6),
+      fall:    Anim(IMG.fall,    32, 32, 10,  1),
+      hit:     Anim(IMG.hit,     32, 32, 20,  7),
+    },
+  };
+}
+
+// ── 게임 상태 ───────────────────────────────────────────────────
+let player, strawberries, score, lives, gameState;
+// gameState: 'playing' | 'win' | 'lose'
+
+function initGame() {
+  player = makePlayer();
+  score  = 0;
+  lives  = 3;
+  gameState = 'playing';
+  document.getElementById('msg').textContent = '';
+
+  strawberries = STRAWBERRY_TILES.map((t, i) => ({
+    x: t.col * TS + (TS - 13*SCALE) / 2,
+    y: t.row * TS - 16*SCALE,
+    w: 13 * SCALE,
+    h: 16 * SCALE,
+    collected: false,
+    anim: Anim(IMG.strawberry, 13, 16, 12, 17),
+  }));
+
+  updateHUD();
+}
+
+function updateHUD() {
+  document.getElementById('scoreEl').textContent = score;
+  document.getElementById('livesEl').textContent = lives;
+}
+
+// ── 입력 ───────────────────────────────────────────────────────
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') initGame();
+
+  // 점프 (keydown 순간에만)
+  if ((e.code === 'Space' || e.code === 'ArrowUp') && gameState === 'playing') {
+    if (player.jumpsLeft > 0) {
+      if (player.jumpsLeft === 2) {
+        player.vy = JUMP_V;
+        player.state = 'jump';
+        playSfx(SFX.jump);
+      } else {
+        player.vy = DBL_JUMP_V;
+        player.state = 'dblJump';
+        playSfx(SFX.jump);
+      }
+      player.jumpsLeft--;
+      player.onGround = false;
+    }
+  }
+  e.preventDefault();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// ── 충돌 처리 ──────────────────────────────────────────────────
+function resolveCollision(p) {
+  const W = PLAYER_W, H = PLAYER_H;
+
+  // 세로 먼저
+  if (p.vy > 0) {
+    // 아래로 이동 중: 발끝 체크
+    const footY = p.y + H;
+    const left  = p.x + 2;
+    const right = p.x + W - 2;
+    if (isSolid(tileAt(left,  footY)) || isSolid(tileAt(right, footY))) {
+      const tileRow = Math.floor(footY / TS);
+      p.y = tileRow * TS - H;
+      p.vy = 0;
+      p.onGround  = true;
+      p.jumpsLeft = 2;
+    }
+  } else if (p.vy < 0) {
+    // 위로 이동 중: 머리 체크
+    const headY = p.y;
+    const left  = p.x + 2;
+    const right = p.x + W - 2;
+    if (isSolid(tileAt(left,  headY)) || isSolid(tileAt(right, headY))) {
+      const tileRow = Math.floor(headY / TS);
+      p.y = (tileRow + 1) * TS;
+      p.vy = 0;
+    }
+  }
+
+  // 가로
+  if (p.vx > 0) {
+    const right = p.x + W;
+    const top   = p.y + 2;
+    const bot   = p.y + H - 2;
+    if (isSolid(tileAt(right, top)) || isSolid(tileAt(right, bot))) {
+      const tileCol = Math.floor(right / TS);
+      p.x = tileCol * TS - W;
+      p.vx = 0;
+    }
+  } else if (p.vx < 0) {
+    const left = p.x;
+    const top  = p.y + 2;
+    const bot  = p.y + H - 2;
+    if (isSolid(tileAt(left, top)) || isSolid(tileAt(left, bot))) {
+      const tileCol = Math.floor(left / TS);
+      p.x = (tileCol + 1) * TS;
+      p.vx = 0;
+    }
+  }
+
+  // 맵 경계
+  if (p.x < 0) p.x = 0;
+  if (p.x + W > COLS * TS) p.x = COLS * TS - W;
+}
+
+// ── 업데이트 ──────────────────────────────────────────────────
+let lastTime = 0;
+function update(dt) {
+  if (gameState !== 'playing') return;
+
+  const p = player;
+
+  // 피격 무적
+  if (p.hitTimer > 0) p.hitTimer -= dt;
+
+  // 가로 이동
+  p.vx = 0;
+  if (keys['ArrowLeft'])  { p.vx = -MOVE_SPD; p.facing = -1; }
+  if (keys['ArrowRight']) { p.vx =  MOVE_SPD; p.facing =  1; }
+
+  // 중력
+  p.vy += GRAVITY * dt;
+  if (p.vy > 900) p.vy = 900; // 최대 낙하속도
+
+  // 이동
+  p.onGround = false;
+  p.x += p.vx * dt;
+  p.y += p.vy * dt;
+  resolveCollision(p);
+
+  // 맵 아래로 떨어지면 목숨 감소
+  if (p.y > ROWS * TS + 32) {
+    playSfx(SFX.fall);
+    lives--;
+    updateHUD();
+    if (lives <= 0) { gameState = 'lose'; showMsg('게임 오버! R 키로 다시 시작'); return; }
+    p.x = 1 * TS; p.y = 6 * TS; p.vx = 0; p.vy = 0; p.jumpsLeft = 2;
+  }
+
+  // 애니메이션 상태 결정
+  if (p.hitTimer > 0) {
+    p.state = 'hit';
+  } else if (!p.onGround && p.vy < 0 && p.jumpsLeft === 0) {
+    p.state = 'dblJump';
+  } else if (!p.onGround && p.vy < 0) {
+    p.state = 'jump';
+  } else if (!p.onGround && p.vy >= 0) {
+    p.state = 'fall';
+  } else if (p.vx !== 0) {
+    p.state = 'run';
+  } else {
+    p.state = 'idle';
+  }
+
+  // 애니메이션 업데이트
+  for (const k in p.anims) updateAnim(p.anims[k], dt);
+
+  // 딸기 충돌
+  for (const s of strawberries) {
+    if (s.collected) continue;
+    updateAnim(s.anim, dt);
+    const overlap =
+      p.x < s.x + s.w && p.x + PLAYER_W > s.x &&
+      p.y < s.y + s.h && p.y + PLAYER_H > s.y;
+    if (overlap) {
+      s.collected = true;
+      score++;
+      updateHUD();
+      playSfx(score % 5 === 0 ? SFX.coinDbl : SFX.coin);
+      if (score >= 10) { gameState = 'win'; showMsg('클리어! 🎉 R 키로 다시 시작'); }
+    }
+  }
+}
+
+function showMsg(txt) {
+  document.getElementById('msg').textContent = txt;
+}
+
+// ── 그리기 ───────────────────────────────────────────────────────
+function drawBg() {
+  if (!IMG.bg.complete) return;
+  const pat = ctx.createPattern(IMG.bg, 'repeat');
+  ctx.fillStyle = pat;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+function drawTerrain() {
+  if (!IMG.terrain.complete) return;
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const t = MAP[r][c];
+      if (t === 0) continue;
+      // 위쪽 타일 (맨 위가 1일 때)
+      const isTileAboveSolid = r > 0 && isSolid(MAP[r-1][c]);
+      const tileType = (!isTileAboveSolid && t === 1) ? T_TOP : T_MID;
+      ctx.drawImage(
+        IMG.terrain,
+        tileType.tx * TILE, tileType.ty * TILE, TILE, TILE,
+        c * TS, r * TS, TS, TS
+      );
+      // 그 아래도 채우기
+      if (MAP_FILL_BELOW && t === 1) {
+        // 현재 타일 아래 행들이 맵 밖이면 중간 타일로 채움
+        // (이미 맵에 1로 표시한 행들은 위에서 처리됨)
+      }
+    }
+  }
+}
+
+function drawStrawberries() {
+  for (const s of strawberries) {
+    if (s.collected) continue;
+    drawAnim(s.anim, ctx, s.x, s.y, s.w, s.h);
+  }
+}
+
+function drawPlayer() {
+  const p = player;
+  // 피격 시 깜빡임
+  if (p.hitTimer > 0 && Math.floor(p.hitTimer * 10) % 2 === 0) return;
+  const anim = p.anims[p.state] || p.anims.idle;
+  drawAnim(anim, ctx, p.x, p.y, PLAYER_W, PLAYER_H, p.facing === -1);
+}
+
+// ── 메인 루프 ─────────────────────────────────────────────────────
+function loop(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+
+  update(dt);
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  drawBg();
+  drawTerrain();
+  drawStrawberries();
+  drawPlayer();
+
+  requestAnimationFrame(loop);
+}
+
+// ── BGM 시작 (첫 클릭 후) ─────────────────────────────────────
+let bgmStarted = false;
+window.addEventListener('keydown', () => {
+  if (!bgmStarted) { bgmStarted = true; SFX.bgm.play().catch(()=>{}); }
+}, { once: false });
+
+// ── 초기화 & 시작 ──────────────────────────────────────────────
+initGame();
+requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
