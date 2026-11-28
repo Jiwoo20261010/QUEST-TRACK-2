@@ -41,7 +41,7 @@
 </head>
 <body>
   <div id="ui">
-    <span>🍓 딸기: <span id="scoreEl">0</span> / 10</span>
+    <span>🍓 딸기: <span id="scoreEl">0</span> / 15</span>
     <span>❤️ 목숨: <span id="livesEl">3</span></span>
   </div>
   <canvas id="canvas" width="480" height="320"></canvas>
@@ -135,13 +135,27 @@ function tileAt(px, py) {
 // 타일이 솔리드(착지 가능)인지
 function isSolid(t) { return t === 1 || t === 2; }
 
-// ── 딸기 위치 (타일 위) ────────────────────────────────────────
-const STRAWBERRY_TILES = [
-  {col:1,  row:7}, {col:4,  row:7}, {col:7,  row:7},
-  {col:12, row:7}, {col:3,  row:2}, {col:10, row:2},
-  {col:11, row:2}, {col:6,  row:4}, {col:7,  row:4},
-  {col:14, row:7},
-];
+// ── 딸기 위치 (새로 시작할 때마다 무작위) ─────────────────────
+const STRAWBERRY_COUNT = 15;
+
+// 딸기를 놓을 수 있는 칸: 땅이 아닌 빈 칸, 맨 아래 두 줄(구멍 속) 제외,
+// 개구리가 처음 서는 칸(1열 5~6행) 제외
+function randomStrawberryTiles() {
+  const spots = [];
+  for (let r = 0; r <= 7; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (MAP[r][c] !== 0) continue;
+      if (c === 1 && (r === 5 || r === 6)) continue;
+      spots.push({ col: c, row: r });
+    }
+  }
+  // 섞어서 앞에서부터 15개
+  for (let i = spots.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [spots[i], spots[j]] = [spots[j], spots[i]];
+  }
+  return spots.slice(0, STRAWBERRY_COUNT);
+}
 
 // ── 애니메이션 헬퍼 ──────────────────────────────────────────
 function Anim(img, frameW, frameH, fps, totalFrames) {
@@ -206,9 +220,9 @@ function initGame() {
   gameState = 'playing';
   document.getElementById('msg').textContent = '';
 
-  strawberries = STRAWBERRY_TILES.map((t, i) => ({
+  strawberries = randomStrawberryTiles().map((t, i) => ({
     x: t.col * TS + (TS - 13*SCALE) / 2,
-    y: t.row * TS - 16*SCALE,
+    y: t.row * TS,
     w: 13 * SCALE,
     h: 16 * SCALE,
     collected: false,
@@ -368,7 +382,7 @@ function update(dt) {
       score++;
       updateHUD();
       playSfx(score % 5 === 0 ? SFX.coinDbl : SFX.coin);
-      if (score >= 10) { gameState = 'win'; showMsg('클리어! 🎉 R 키로 다시 시작'); }
+      if (score >= STRAWBERRY_COUNT) { gameState = 'win'; showMsg('클리어! 🎉 R 키로 다시 시작'); }
     }
   }
 }

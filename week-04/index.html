@@ -1,0 +1,993 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <title>과녁 사격 훈련장 3D</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #11131f;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      font-family: 'Courier New', monospace;
+      color: #ddd;
+    }
+    #stage {
+      position: relative;
+      width: 800px; height: 500px;
+      border: 3px solid #333a55;
+      box-sizing: content-box;
+      /* 3D 방 맨 끝으로 보이는 파란 무늬 배경 */
+      background: #1e2a44 url('assets/images/blue-pattern-background.png') repeat;
+      background-size: 128px 128px;
+      image-rendering: pixelated;
+    }
+    #stage canvas { position: absolute; left: 0; top: 0; width: 800px; height: 500px; image-rendering: pixelated; }
+    #canvas { cursor: none; }      /* 마우스 화살표 숨기고 조준점을 직접 그림 */
+    #hint { color: #888; font-size: 13px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="view3d" width="800" height="500"></canvas>
+    <canvas id="canvas" width="800" height="500"></canvas>
+  </div>
+  <div id="hint">마우스로 조준 · 클릭으로 발사 · 시간 안에 목표만큼 맞히면 다음 라운드 (3D 를 그리려면 인터넷이 필요해요)</div>
+
+<!-- 3D 도구 Three.js (인터넷에서 불러옴) -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ════════════════════════════════════════════════════════════════
+//  화면 두 겹: 아래 = 3D (Three.js), 위 = 2D 글자판·조준점 (그림 에셋)
+// ════════════════════════════════════════════════════════════════
+const canvas = document.getElementById('canvas');   // 위쪽 2D 판 (마우스도 여기서 받음)
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+ctx.imageSmoothingEnabled = false;                   // 픽셀 아트: 최근접(nearest) 필터
+
+if (typeof THREE === 'undefined') {
+  ctx.fillStyle = '#11131f'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#ff6666'; ctx.font = 'bold 22px Courier New'; ctx.textAlign = 'center';
+  ctx.fillText('3D 도구(Three.js)를 불러오지 못했어요.', W / 2, H / 2 - 10);
+  ctx.fillStyle = '#ffffff'; ctx.font = '16px Courier New';
+  ctx.fillText('인터넷 연결을 확인하고 새로고침해 주세요.', W / 2, H / 2 + 20);
+  throw new Error('THREE 없음');
+}
+
+// ── 그림 불러오기 (assets/images/) — 2D 판에서 씀 ─────────────────
+function loadImg(src) { const i = new Image(); i.src = src; return i; }
+const IMG = {
+  bg:      loadImg('assets/images/blue-pattern-background.png'),   // 64×64 (3D 방 끝 배경)
+  target:  loadImg('assets/images/crosshair-target-rings.png'),    // 148×148 (조준점)
+  monitor: loadImg('assets/images/monitor-face_blink.png'),        // 21×18 × 4프레임
+};
+
+// ── 소리 불러오기 (assets/sounds/) ───────────────────────────────
+function loadSnd(src, vol = 0.8) { const a = new Audio(src); a.volume = vol; return a; }
+const SND = {
+  laser:    loadSnd('assets/sounds/laser-small.ogg', 0.5),
+  prepare:  loadSnd('assets/sounds/prepare-yourself.ogg'),
+  round1:   loadSnd('assets/sounds/round-1.ogg'),
+  flawless: loadSnd('assets/sounds/flawless-victory.ogg'),
+};
+const soundLog = [];   // 어떤 소리를 냈는지 기록 (확인 도구가 읽음)
+function play(name) {
+  soundLog.push(name);
+  const a = SND[name];
+  if (name === 'laser') {               // 연사해도 겹쳐 들리게 복사해서 재생
+    const c = a.cloneNode(); c.volume = a.volume; c.play().catch(() => {});
+  } else {
+    a.currentTime = 0; a.play().catch(() => {});
+  }
+}
+
+// 라운드 목소리: 1은 파일, 2~4는 파일이 없어서 브라우저 목소리로 읽음
+const NUM_WORD = ['', 'one', 'two', 'three', 'four'];
+function sayRound(n) {
+  if (n === 1) { play('round1'); return; }
+  saySpeech('Round ' + n, 'Round ' + NUM_WORD[n] + '!');
+}
+// 브라우저 목소리를 파일 속 목소리(굵은 남자 진행자)와 비슷하게:
+// 영어 남자 목소리를 하나 골라 모든 대사에 똑같이 쓰고, 낮고 힘 있게 읽음
+const MALE_NAMES = ['David', 'Mark', 'Guy', 'Christopher', 'Eric', 'Daniel', 'Alex', 'Fred', 'Male'];
+let announcer = null;
+function pickAnnouncer() {
+  if (!('speechSynthesis' in window)) return;
+  const en = speechSynthesis.getVoices().filter(v => v.lang && v.lang.startsWith('en'));
+  announcer = en.find(v => MALE_NAMES.some(n => v.name.includes(n))) || en[0] || null;
+}
+if ('speechSynthesis' in window) { pickAnnouncer(); speechSynthesis.onvoiceschanged = pickAnnouncer; }
+function saySpeech(name, words = name) {
+  soundLog.push('speech:' + name);
+  if (!('speechSynthesis' in window)) return;
+  const u = new SpeechSynthesisUtterance(words);
+  if (announcer) u.voice = announcer;
+  u.lang = 'en-US'; u.rate = 0.8; u.pitch = 0.3; u.volume = 1;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+// 위험 신호음 (파일 없이 브라우저가 직접 만드는 '삑' 소리)
+let audioCtx = null;
+function beep(freq = 880, dur = 0.08) {
+  soundLog.push('beep');
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'square'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.08, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* 소리를 못 내도 게임은 계속 */ }
+}
+
+// ── 라운드 설정 (뒤로 갈수록 어려움) ─────────────────────────────
+//  goal: 맞혀야 할 수   time: 제한 시간(초)   size: 과녁 반지름(3D 단위)
+//  에임 트레이너처럼: 로봇이 던진 과녁이 화면 아무 곳으로 날아가 잠깐 멈춰 떠 있음 → 재빨리 조준해서 맞히기
+//  fly: 날아가는 시간   hold: 멈춰 떠 있는 시간 (지나면 떨어짐)   life = fly + hold
+//  count: 동시에 떠 있는 과녁 수   gap: 다음 던지기까지 쉬는 시간
+//  arm: 팔 휘두르는 빠르기 (2 = 두 배 빠름)   both: 양팔로 번갈아 던지기
+//  curve: 날아갈 때 옆으로 휘는 정도   sway: 로봇이 옆으로 왔다 갔다 하는 폭
+//  near/far: 과녁이 멈추는 거리 (멀수록 작게 보임)
+const ROUNDS = [
+  { goal: 10, time: 20, size: 0.80, fly: 0.90, hold: 1.6, count: 1, gap: 0.30, arm: 1.0, both: false, curve: 0.0, sway: 0.0, near: 6, far:  8 },
+  { goal: 14, time: 20, size: 0.68, fly: 0.75, hold: 1.2, count: 1, gap: 0.20, arm: 1.4, both: false, curve: 1.5, sway: 1.5, near: 6, far:  9 },
+  { goal: 18, time: 20, size: 0.58, fly: 0.60, hold: 1.0, count: 2, gap: 0.25, arm: 1.8, both: true,  curve: 2.5, sway: 2.5, near: 7, far: 10 },
+  { goal: 20, time: 20, size: 0.50, fly: 0.50, hold: 0.8, count: 2, gap: 0.15, arm: 2.2, both: true,  curve: 3.5, sway: 3.5, near: 7, far: 11 },
+];
+ROUNDS.forEach(r => r.life = r.fly + r.hold);
+
+// ════════════════════════════════════════════════════════════════
+//  3D 장면
+// ════════════════════════════════════════════════════════════════
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('view3d'), alpha: true, antialias: false });
+renderer.setPixelRatio(0.5);        // 절반 해상도로 그려서 픽셀 아트 느낌
+renderer.setSize(W, H, false);
+renderer.setClearColor(0x000000, 0); // 방 끝은 투명 → 뒤의 파란 무늬 배경이 보임
+
+const scene = new THREE.Scene();
+const EYE_Y = 1.6;
+const camera = new THREE.PerspectiveCamera(70, W / H, 0.05, 100);
+camera.position.set(0, EYE_Y, 0);
+scene.add(camera);
+
+scene.add(new THREE.HemisphereLight(0xbfd4ff, 0x202030, 0.75));
+const sun = new THREE.DirectionalLight(0xffffff, 0.7);
+sun.position.set(3, 8, 4);
+scene.add(sun);
+
+const mat = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.8, metalness: 0.1, ...extra });
+const glowMat = color => new THREE.MeshBasicMaterial({ color });
+
+// 사격장 방: 바닥·천장·양쪽 벽 (끝은 뚫려 있음)
+const ROOM_W = 16, ROOM_H = 7.5, ROOM_L = 40;
+function addBox(w, h, d, x, y, z, material, parent = scene) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z); parent.add(m); return m;
+}
+addBox(ROOM_W, 0.2, ROOM_L, 0, -0.1, -ROOM_L / 2 + 2, mat(0x2a3048));            // 바닥
+addBox(ROOM_W, 0.2, ROOM_L, 0, ROOM_H + 0.1, -ROOM_L / 2 + 2, mat(0x1a1e2e));     // 천장
+addBox(0.2, ROOM_H, ROOM_L, -ROOM_W / 2, ROOM_H / 2, -ROOM_L / 2 + 2, mat(0x323a58)); // 왼쪽 벽
+addBox(0.2, ROOM_H, ROOM_L,  ROOM_W / 2, ROOM_H / 2, -ROOM_L / 2 + 2, mat(0x323a58)); // 오른쪽 벽
+// 바닥 줄무늬·벽 주황 띠·천장 불빛 (거리감이 보이게)
+const floorGrid = new THREE.GridHelper(ROOM_L, 20, 0x4a5580, 0x3a4468);
+floorGrid.position.set(0, 0.01, -ROOM_L / 2 + 2);
+scene.add(floorGrid);
+for (const side of [-1, 1]) {
+  addBox(0.05, 0.15, ROOM_L, side * (ROOM_W / 2 - 0.12), 1.0, -ROOM_L / 2 + 2, glowMat(0xffb84d));
+  addBox(0.05, 0.08, ROOM_L, side * (ROOM_W / 2 - 0.12), 5.5, -ROOM_L / 2 + 2, glowMat(0x39d0ff));
+}
+for (let z = -2; z > -ROOM_L + 2; z -= 5) addBox(4, 0.06, 0.4, 0, ROOM_H - 0.02, z, glowMat(0xe8f2ff));
+// 내 앞 사격대 (어두운 책상 + 앞 모서리에 가는 주황 줄)
+addBox(ROOM_W, 0.9, 0.8, 0, 0.45, -1.6, mat(0x1c2030));
+addBox(ROOM_W, 0.03, 0.03, 0, 0.91, -2.0, glowMat(0xffb84d));
+
+// ── 3D 과녁 (빨강·흰색 원판 겹치기) ──────────────────────────────
+function makeTargetMesh(r) {
+  const g = new THREE.Group();
+  const layers = [[1, 0xe84a4a], [0.72, 0xffffff], [0.5, 0xe84a4a], [0.28, 0xffffff], [0.11, 0xe84a4a]];
+  layers.forEach(([k, color], i) => {
+    const geo = new THREE.CylinderGeometry(r * k, r * k, 0.08 + i * 0.02, 32);
+    geo.rotateX(Math.PI / 2);                     // 둥근 면이 앞(+z)을 보게
+    g.add(new THREE.Mesh(geo, mat(color, { roughness: 0.5, emissive: color, emissiveIntensity: 0.45 })));
+  });
+  // 뒤쪽 테두리 (입체감)
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(r, r * 0.08, 8, 32), mat(0x7a1f1f));
+  g.add(rim);
+  return g;
+}
+
+// ── 테스트장 로봇 (앞에 서서 과녁을 던짐) ──────────────────────
+const ROBOT_Z = -12;
+const robot = new THREE.Group();
+robot.position.set(0, 0, ROBOT_Z);
+robot.scale.setScalar(1.35);
+scene.add(robot);
+const RM = {
+  body:  mat(0x8a93b0, { metalness: 0.6, roughness: 0.35 }),
+  dark:  mat(0x3a4058, { metalness: 0.5, roughness: 0.5 }),
+  joint: mat(0x22263a),
+  stripe: glowMat(0xffb84d),
+  screen: glowMat(0x06303c),
+  light: new THREE.MeshBasicMaterial({ color: 0x39d0ff }),
+  eye:   new THREE.MeshBasicMaterial({ color: 0x5ff0ff }),
+  bulb:  new THREE.MeshBasicMaterial({ color: 0xff3344 }),
+};
+for (const s of [-1, 1]) {
+  addBox(0.36, 1.2, 0.36, s * 0.35, 0.6, 0, RM.dark, robot);         // 다리
+  addBox(0.5, 0.15, 0.6, s * 0.35, 0.075, 0.1, RM.joint, robot);     // 발
+}
+addBox(1.1, 0.3, 0.6, 0, 1.3, 0, RM.joint, robot);                  // 골반
+addBox(1.4, 1.2, 0.8, 0, 2.0, 0, RM.body, robot);                   // 몸통
+addBox(1.42, 0.12, 0.82, 0, 2.25, 0, RM.stripe, robot);             // 주황 띠
+addBox(0.34, 0.34, 0.05, 0, 1.8, 0.42, RM.light, robot);            // 가슴 불빛
+addBox(0.3, 0.2, 0.3, 0, 2.7, 0, RM.joint, robot);                  // 목
+const robotHead = new THREE.Group();
+robotHead.position.set(0, 3.25, 0);
+robot.add(robotHead);
+addBox(1.2, 0.95, 0.85, 0, 0, 0, RM.dark, robotHead);               // 머리
+addBox(1.0, 0.75, 0.05, 0, 0, 0.43, RM.screen, robotHead);          // 얼굴 화면
+const robotEyes = [-0.22, 0.22].map(x => addBox(0.16, 0.22, 0.03, x, 0.08, 0.47, RM.eye, robotHead));
+addBox(0.42, 0.06, 0.03, 0, -0.2, 0.47, RM.eye, robotHead);         // 입
+addBox(0.05, 0.4, 0.05, 0, 0.65, 0, RM.joint, robotHead);           // 안테나
+const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), RM.bulb);
+bulb.position.set(0, 0.9, 0); robotHead.add(bulb);
+// 팔: 어깨를 중심으로 돌아감. 오른쪽(화면 기준) 팔이 던지는 팔
+function makeArm(x) {
+  const shoulder = new THREE.Group();
+  shoulder.position.set(x, 2.45, 0);
+  robot.add(shoulder);
+  addBox(0.36, 0.36, 0.36, 0, 0, 0, RM.joint, shoulder);
+  addBox(0.28, 0.9, 0.28, 0, -0.5, 0, RM.body, shoulder);
+  addBox(0.4, 0.32, 0.4, 0, -1.05, 0, RM.dark, shoulder);
+  const hand = new THREE.Object3D();
+  hand.position.set(0, -1.1, 0.1);
+  shoulder.add(hand);
+  return { shoulder, hand, throwing: false, t: 0, released: false };
+}
+const throwArm = makeArm(0.9);     // 화면 오른쪽 팔 (늘 던짐)
+const otherArm = makeArm(-0.9);    // 왼쪽 팔 (ROUND 3 부터 번갈아 던짐)
+const arms = [throwArm, otherArm];
+
+// 던지는 동작: 0~0.25초 팔을 뒤로 젖힘 → 0.25~0.4초 앞으로 휘두름(0.33초에 놓음) → 0.6초까지 제자리
+const THROW_TIME = 0.6, RELEASE_AT = 0.33;
+function armAngle(t) {
+  const ease = k => k * k * (3 - 2 * k);
+  if (t < 0.25) return -3.6 * ease(t / 0.25);
+  if (t < 0.4)  return -3.6 + 2.6 * ease((t - 0.25) / 0.15);
+  return -1.0 * (1 - ease(Math.min(1, (t - 0.4) / 0.2)));
+}
+function setRobotFace(color) { RM.eye.color.set(color); RM.light.color.set(color); }
+
+// ── 3D 총 (화면 오른쪽 아래, 카메라에 붙어 다님) ────────────────
+const gun = new THREE.Group();        // 조준 방향으로 돌아가는 부분
+const gunKick = new THREE.Group();    // 반동으로 밀리는 부분
+gun.add(gunKick);
+camera.add(gun);
+const GUN_POS = new THREE.Vector3(0.42, -0.36, -0.75);
+gun.position.copy(GUN_POS);
+gun.rotation.y = Math.PI;     // 처음부터 앞(화면 안쪽)을 보게
+const GM = {
+  dark: mat(0x2f3446, { metalness: 0.5, roughness: 0.4 }),
+  mid:  mat(0x4a5370, { metalness: 0.5, roughness: 0.4 }),
+  black: mat(0x15182a, { metalness: 0.3, roughness: 0.6 }),
+  orange: glowMat(0xffb84d),
+  cyan: new THREE.MeshBasicMaterial({ color: 0x39d0ff }),
+  skin: mat(0xe0a46a),
+  sleeve: mat(0x2d4a7a),
+  red: glowMat(0xff4d4d),
+};
+// 총은 +z 쪽이 총구 (lookAt 이 +z 를 목표로 돌림)
+addBox(0.10, 0.12, 0.42, 0, 0, 0.02, GM.dark, gunKick);          // 몸통
+addBox(0.104, 0.03, 0.40, 0, 0.065, 0.02, GM.mid, gunKick);       // 윗면
+addBox(0.06, 0.035, 0.18, 0, 0.095, -0.02, GM.black, gunKick);    // 위 레일
+addBox(0.02, 0.03, 0.02, 0, 0.12, 0.06, GM.black, gunKick);       // 가늠쇠
+addBox(0.01, 0.01, 0.01, 0, 0.14, 0.06, GM.red, gunKick);         // 가늠쇠 빨간 점
+const cell = addBox(0.106, 0.04, 0.16, 0, 0.01, -0.03, GM.cyan, gunKick); // 에너지 창 (빛남)
+addBox(0.106, 0.02, 0.10, 0, -0.04, 0.14, GM.orange, gunKick);    // 주황 줄
+addBox(0.07, 0.09, 0.22, 0, 0.0, 0.33, GM.mid, gunKick);          // 총열 덮개
+for (let i = 0; i < 3; i++) addBox(0.074, 0.02, 0.02, 0, 0.0, 0.26 + i * 0.06, GM.black, gunKick); // 구멍
+const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.14, 12), GM.black);
+barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 0.0, 0.5); gunKick.add(barrel);
+addBox(0.06, 0.06, 0.03, 0, 0.0, 0.57, GM.dark, gunKick);         // 총구
+addBox(0.03, 0.03, 0.01, 0, 0.0, 0.587, GM.cyan, gunKick);        // 총구 빛
+addBox(0.07, 0.16, 0.08, 0, -0.12, -0.08, GM.black, gunKick);     // 손잡이
+addBox(0.03, 0.05, 0.08, 0, -0.08, 0.04, GM.black, gunKick);      // 방아쇠 울
+addBox(0.11, 0.12, 0.11, 0.0, -0.14, -0.08, GM.skin, gunKick);    // 손
+addBox(0.13, 0.13, 0.30, 0.02, -0.2, -0.3, GM.sleeve, gunKick);   // 소매
+const muzzlePoint = new THREE.Object3D();
+muzzlePoint.position.set(0, 0, 0.6); gunKick.add(muzzlePoint);
+// 총구 불꽃 (쏠 때만 잠깐)
+const flashMesh = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 8), new THREE.MeshBasicMaterial({ color: 0xbfefff }));
+flashMesh.position.copy(muzzlePoint.position); flashMesh.visible = false; gunKick.add(flashMesh);
+const flashLight = new THREE.PointLight(0x7fd4ff, 0, 6);
+flashLight.position.copy(muzzlePoint.position); gunKick.add(flashLight);
+
+// 레이저 줄 (쏜 순간 잠깐 보임)
+const beamMat = new THREE.MeshBasicMaterial({ color: 0x9fe8ff, transparent: true, opacity: 0 });
+const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1, 6), beamMat);
+beam.visible = false; scene.add(beam);
+
+// ── 3D 해골 (죽었을 때) ─────────────────────────────────────────
+//  X = 뼈   o = 구멍(눈·코·이 사이)   . = 빈 곳
+const SKULL = [
+  '....XXXXXX....',
+  '..XXXXXXXXXX..',
+  '.XXXXXXXXXXXX.',
+  'XXXXXXXXXXXXXX',
+  'XXXXXXXXXXXXXX',
+  'XXoooXXXXoooXX',
+  'XXoooXXXXoooXX',
+  'XXoooXXXXoooXX',
+  'XXXXXXooXXXXXX',
+  '.XXXXXooXXXXX.',
+  '..XXXXXXXXXX..',
+  '...XXoXXoXX...',
+  '...XXXXXXXX...',
+];
+const skull = new THREE.Group();
+const skullEyeMat = new THREE.MeshBasicMaterial({ color: 0xff2030 });
+{
+  const bone = mat(0xeeeadc, { roughness: 0.6, emissive: 0xeeeadc, emissiveIntensity: 0.5 });
+  const jaw  = mat(0xcfc8b0, { roughness: 0.6, emissive: 0xcfc8b0, emissiveIntensity: 0.4 });
+  const hole = mat(0x1a1013);
+  const V = 0.1, rows = SKULL.length, colsN = SKULL[0].length;
+  SKULL.forEach((line, r) => [...line].forEach((ch, c) => {
+    if (ch === '.') return;
+    const x = (c - colsN / 2 + 0.5) * V, y = (rows / 2 - r - 0.5) * V;
+    if (ch === 'X') addBox(V, V, V * 4, x, y, 0, r >= 10 ? jaw : bone, skull);     // 뼈는 두껍게
+    else addBox(V, V, V, x, y, -V * 1.5, r <= 7 ? skullEyeMat : hole, skull);      // 구멍은 안쪽 깊이
+  }));
+}
+skull.visible = false;
+camera.add(skull);
+
+// ── 부서지는 조각 (맞혔을 때) ───────────────────────────────────
+const shardGeo = new THREE.BoxGeometry(0.12, 0.12, 0.12);
+const shardMats = [mat(0xe84a4a), mat(0xffffff), glowMat(0xffdd55)];
+
+// ════════════════════════════════════════════════════════════════
+//  게임 상태
+// ════════════════════════════════════════════════════════════════
+//  state: title | intro | play | clear | fail | win
+const G = {
+  state: 'title', round: 1, stateTime: 0,
+  hits: 0, shots: 0, totalHits: 0, totalShots: 0, timeLeft: 0,
+  targets: [], spawnWait: 0,
+  mouse: { x: W / 2, y: H / 2 },
+  recoil: 0, flash: 0, beamT: 0, shards: [], popups: [],
+  monitorFrame: 0, monitorTime: 0,
+  clock: 0, lastBeepSec: 99,
+  // 로봇 던지기
+  throwCD: 0, throws: 0, nextArm: 0, lastHover: null,
+  combo: 0, bestCombo: 0,
+  // 전체 통계용 기록
+  stats: [], tries: [0, 0, 0, 0], playTime: 0, bestReact: null, reactSum: 0, reactN: 0,
+};
+const cfg = () => ROUNDS[G.round - 1];
+function setState(s) { G.state = s; G.stateTime = 0; }
+
+function clearTargets() {
+  for (const t of G.targets) scene.remove(t.mesh);
+  G.targets = [];
+}
+
+function startRound(n) {
+  G.round = n;
+  G.hits = 0; G.shots = 0;
+  G.timeLeft = ROUNDS[n - 1].time;
+  clearTargets(); G.spawnWait = 0;
+  G.saidRound = false;
+  G.lastBeepSec = 99;
+  G.tries[n - 1]++;                      // 이 라운드를 몇 번째 하는지
+  G.reactSum = 0; G.reactN = 0;
+  for (const a of arms) { a.throwing = false; a.released = false; }
+  G.throwCD = 0.2; G.nextArm = 0; G.combo = 0;
+  setState('intro');
+  play('prepare');                       // "Prepare yourself" = 준비하라(get ready)
+}
+
+function newGame() {
+  G.totalHits = 0; G.totalShots = 0;
+  G.stats = []; G.tries = ROUNDS.map(() => 0); G.playTime = 0; G.bestReact = null; G.bestCombo = 0;
+  startRound(1);
+}
+
+// ── 로봇이 과녁 던지기 ──────────────────────────────────────────
+// 로봇 손에서 출발 → 화면 아무 곳(멈출 자리)으로 휘어 날아감 → 잠깐 멈춰 떠 있음 → 안 맞히면 떨어짐
+const rand = (a, b) => a + Math.random() * (b - a);
+const hoverLog = [];
+const TAN_HALF = Math.tan(THREE.MathUtils.degToRad(70 / 2));   // 카메라 시야
+// 멈출 자리 고르기: 화면 전체(위 글자판·아래 총 빼고)에서 무작위 → 3D 위치로 바꿈.
+// 바로 전 자리와 너무 가까우면 다시 골라서 매번 다른 곳으로 고개를 돌리게 함
+function pickHoverPoint(r) {
+  const c = cfg();
+  let best = null;
+  for (let tries = 0; tries < 12; tries++) {
+    const sx = rand(-0.85, 0.85), sy = rand(-0.25, 0.7), d = rand(c.near, c.far);
+    const p = new THREE.Vector3(sx * TAN_HALF * (W / H) * d, EYE_Y + sy * TAN_HALF * d, -d);
+    p.x = Math.max(-ROOM_W / 2 + 1, Math.min(ROOM_W / 2 - 1, p.x));
+    p.y = Math.max(r + 0.6, Math.min(ROOM_H - 0.6, p.y));
+    const farFromLast = !G.lastHover || Math.hypot(sx - G.lastHover.sx, sy - G.lastHover.sy) > 0.6;
+    const farFromOthers = G.targets.every(t => t.hover.distanceTo(p) > t.r + r + 1);
+    best = { p, sx, sy };
+    if (farFromLast && farFromOthers) break;
+  }
+  G.lastHover = best;
+  hoverLog.push([best.sx, best.sy]);     // 멈춘 자리 기록 (확인 도구가 읽음)
+  return best.p;
+}
+function throwTarget(arm) {
+  const c = cfg(), r = c.size;
+  const p0 = arm.hand.getWorldPosition(new THREE.Vector3());
+  const hover = pickHoverPoint(r);
+  // 날아가는 길: 중간에 위로 솟고, 옆으로 휘는 곡선 (휘는 정도는 라운드마다 커짐)
+  const ctrl = p0.clone().lerp(hover, 0.5);
+  ctrl.y += rand(1, 3);
+  ctrl.x += rand(-1, 1) * c.curve * 2;
+  const mesh = makeTargetMesh(r);
+  mesh.position.copy(p0);
+  mesh.scale.setScalar(0.3);
+  scene.add(mesh);
+  const fly = c.fly * rand(0.85, 1.15), hold = c.hold * rand(0.85, 1.15);
+  G.targets.push({ mesh, r, p0, ctrl, hover, fly, hold, life: fly + hold, fallV: 0,
+                   v: new THREE.Vector3(), age: 0, sx: -999, sy: -999, sr: 0 });
+  G.throws++;
+  arm.count = (arm.count || 0) + 1;     // 팔마다 던진 수
+}
+
+// ── 입력 ────────────────────────────────────────────────────────
+function mousePos(e) {
+  const b = canvas.getBoundingClientRect();
+  return { x: (e.clientX - b.left) * (W / b.width), y: (e.clientY - b.top) * (H / b.height) };
+}
+canvas.addEventListener('mousemove', e => { G.mouse = mousePos(e); });
+canvas.addEventListener('mousedown', e => {
+  G.mouse = mousePos(e);
+  if (G.state === 'title') { newGame(); return; }
+  if (G.state === 'fail' && G.stateTime > 0.8) { startRound(G.round); return; }
+  if (G.state === 'win'  && G.stateTime > 1.5) { newGame(); return; }
+  if (G.state === 'play') shoot(G.mouse.x, G.mouse.y);
+});
+
+// ── 쏘기 (화면 점 → 3D 광선) ────────────────────────────────────
+const raycaster = new THREE.Raycaster();
+function rayFrom(x, y) {
+  raycaster.setFromCamera({ x: x / W * 2 - 1, y: -(y / H * 2 - 1) }, camera);
+  return raycaster;
+}
+function muzzleWorld() { return muzzlePoint.getWorldPosition(new THREE.Vector3()); }
+
+function shoot(x, y) {
+  play('laser');
+  G.shots++; G.totalShots++;
+  G.recoil = 1; G.flash = 0.06;
+  const ray = rayFrom(x, y);
+  const hits = ray.intersectObjects(G.targets.map(t => t.mesh), true);
+  let end = ray.ray.at(30, new THREE.Vector3());
+  if (hits.length) {
+    end = hits[0].point;
+    // 가장 앞에 있는 과녁 찾기
+    let obj = hits[0].object;
+    while (obj.parent && !G.targets.some(t => t.mesh === obj)) obj = obj.parent;
+    const i = G.targets.findIndex(t => t.mesh === obj);
+    if (i >= 0) {
+      const t = G.targets[i];
+      G.targets.splice(i, 1);
+      G.hits++; G.totalHits++;
+      // 반응 속도: 과녁이 멈춘 순간부터 맞힐 때까지 (날아오는 중에 맞히면 "공중!" 으로 표시)
+      const midAir = t.age < t.fly;
+      const react = midAir ? 0 : t.age - t.fly;
+      if (!midAir) {
+        G.reactSum += react; G.reactN++;
+        if (G.bestReact === null || react < G.bestReact) G.bestReact = react;
+      }
+      burst(t.mesh.position, t.r);
+      scene.remove(t.mesh);
+      // 에임 트레이너처럼: 반응 속도(ms)와 연속 명중(콤보)
+      G.combo++; G.bestCombo = Math.max(G.bestCombo, G.combo);
+      G.popups.push({ x: t.sx, y: t.sy, text: midAir ? '공중!' : `${Math.round(react * 1000)}ms`, t: 0.7 });
+      hitTick();
+      if (G.hits >= cfg().goal) roundCleared();
+    }
+  }
+  if (!hits.length) G.combo = 0;            // 빗맞으면 콤보 끊김
+  showBeam(muzzleWorld(), end);
+}
+
+// 맞혔을 때 '틱' 소리 (파일 없이 브라우저가 만드는 소리)
+function hitTick() {
+  soundLog.push('hit');
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'triangle';
+    o.frequency.setValueAtTime(1600, audioCtx.currentTime);
+    o.frequency.exponentialRampToValueAtTime(900, audioCtx.currentTime + 0.06);
+    g.gain.setValueAtTime(0.15, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.08);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + 0.08);
+  } catch (e) { /* 소리를 못 내도 게임은 계속 */ }
+}
+
+function showBeam(a, b) {
+  const dir = new THREE.Vector3().subVectors(b, a);
+  const len = dir.length();
+  beam.position.copy(a).addScaledVector(dir, 0.5);
+  beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  beam.scale.set(1, len, 1);
+  beam.visible = true; G.beamT = 0.08;
+}
+
+// 못 맞힌 과녁이 바닥에 떨어질 때 먼지
+const dustMat = mat(0x9aa3c0);
+function dust(pos) {
+  for (let i = 0; i < 6; i++) {
+    const m = new THREE.Mesh(shardGeo, dustMat);
+    m.position.set(pos.x, 0.1, pos.z);
+    m.scale.setScalar(0.8);
+    scene.add(m);
+    const a = Math.random() * Math.PI * 2;
+    G.shards.push({ m, v: new THREE.Vector3(Math.cos(a) * 2, 2 + Math.random() * 2, Math.sin(a) * 2), spin: new THREE.Vector3(3, 3, 0), t: 0.4 });
+  }
+}
+
+function burst(pos, r) {
+  for (let i = 0; i < 18; i++) {
+    const m = new THREE.Mesh(shardGeo, shardMats[i % 3]);
+    m.position.copy(pos);
+    m.scale.setScalar(r * (0.6 + Math.random() * 0.8));
+    scene.add(m);
+    const v = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.8, Math.random() - 0.2).normalize().multiplyScalar(4 + Math.random() * 5);
+    G.shards.push({ m, v, spin: new THREE.Vector3(Math.random() * 10, Math.random() * 10, 0), t: 0.7 });
+  }
+}
+
+// 끝까지 깨면 VICTORY, 명중률 100% 면 FLAWLESS VICTORY
+function totalAcc() { return G.totalShots ? Math.round(G.totalHits / G.totalShots * 100) : 100; }
+function roundAcc() { return G.shots ? Math.round(G.hits / G.shots * 100) : 100; }
+function winRank(acc) { return acc >= 100 ? 'FLAWLESS VICTORY' : 'VICTORY'; }
+
+// 라운드 통과 조건: 목표만큼 맞히고, 이번 라운드 명중률이 이 숫자 이상
+const PASS_ACC = 70;   // ← 이 숫자만 바꾸면 기준이 바뀜
+
+function failRound(reason) {
+  clearTargets();
+  G.failReason = reason;              // 'time' = 시간 초과, 'acc' = 명중률 부족
+  setState('fail');
+  saySpeech('Mission failed');
+}
+
+function roundCleared() {
+  if (roundAcc() < PASS_ACC) { failRound('acc'); return; }
+  clearTargets();
+  // 이 라운드 기록 남기기
+  G.stats[G.round - 1] = {
+    hits: G.hits, shots: G.shots,
+    used: cfg().time - G.timeLeft,
+    react: G.reactN ? G.reactSum / G.reactN : null,
+    tries: G.tries[G.round - 1],
+  };
+  if (G.round < ROUNDS.length) { setState('clear'); return; }
+  setState('win');
+  G.rank = winRank(totalAcc());
+  if (G.rank === 'FLAWLESS VICTORY') play('flawless');
+  else saySpeech('Victory');
+}
+
+// ── 시간 ────────────────────────────────────────────────────────
+const WARN_SEC = 10, DANGER_SEC = 5;    // 노란 경고 · 빨간 위험 시작 시간
+function timerLevel() {
+  if (G.timeLeft <= DANGER_SEC) return 'danger';
+  if (G.timeLeft <= WARN_SEC) return 'warn';
+  return 'ok';
+}
+
+// ════════════════════════════════════════════════════════════════
+//  업데이트
+// ════════════════════════════════════════════════════════════════
+const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), camRight = new THREE.Vector3();
+
+function update(dt) {
+  G.stateTime += dt;
+  G.clock += dt;
+
+  // 얼굴 모니터 깜빡임: 4프레임, 10fps, 반복
+  G.monitorTime += dt;
+  while (G.monitorTime >= 0.1) { G.monitorTime -= 0.1; G.monitorFrame = (G.monitorFrame + 1) % 4; }
+
+  // 카메라가 마우스 쪽으로 살짝 고개를 돌림
+  const mx = G.mouse.x / W - 0.5, my = G.mouse.y / H - 0.5;
+  camera.rotation.y += (-mx * 0.12 - camera.rotation.y) * Math.min(1, dt * 6);
+  camera.rotation.x += (-my * 0.06 - camera.rotation.x) * Math.min(1, dt * 6);
+  camera.updateMatrixWorld();
+
+  // 총: 마우스가 가리키는 3D 지점을 향해 부드럽게 돌고, 숨 쉬듯 흔들림
+  const aim = rayFrom(G.mouse.x, G.mouse.y).ray.at(25, new THREE.Vector3());
+  gun.position.set(GUN_POS.x + Math.sin(G.clock * 1.6) * 0.006, GUN_POS.y + Math.sin(G.clock * 3.2) * 0.006, GUN_POS.z);
+  // 마우스 쪽으로 반쯤만 돌림 (총 옆면이 늘 보이게)
+  const before = gun.quaternion.clone();
+  gun.lookAt(rayFrom(W * 0.4, H * 0.45).ray.at(25, tmpV));   // 기본 자세: 화면 가운데 조금 왼쪽 위
+  const qBase = gun.quaternion.clone();
+  gun.lookAt(aim);
+  tmpQ.copy(qBase).slerp(gun.quaternion, 0.45);
+  gun.quaternion.copy(before).slerp(tmpQ, Math.min(1, dt * 14));
+  // 반동
+  G.recoil = Math.max(0, G.recoil - dt * 7);
+  gunKick.position.z = -0.08 * G.recoil;
+  gunKick.rotation.x = -0.25 * G.recoil;
+  G.flash = Math.max(0, G.flash - dt);
+  flashMesh.visible = G.flash > 0;
+  flashLight.intensity = G.flash > 0 ? 3 : 0;
+  cell.material.color.setHSL(0.53, 1, G.flash > 0 ? 0.9 : 0.5 + 0.12 * Math.sin(G.clock * 5));
+  if (G.beamT > 0) { G.beamT -= dt; beamMat.opacity = Math.max(0, G.beamT / 0.08); if (G.beamT <= 0) beam.visible = false; }
+
+  // 부서진 조각
+  for (const s of G.shards) {
+    s.v.y -= 12 * dt;
+    s.m.position.addScaledVector(s.v, dt);
+    s.m.rotation.x += s.spin.x * dt; s.m.rotation.y += s.spin.y * dt;
+    s.t -= dt;
+    s.m.scale.multiplyScalar(Math.max(0, 1 - dt * 2));
+    if (s.t <= 0) scene.remove(s.m);
+  }
+  G.shards = G.shards.filter(s => s.t > 0);
+  for (const p of G.popups) { p.y -= 40 * dt; p.t -= dt; }
+  G.popups = G.popups.filter(p => p.t > 0);
+
+  // 해골: 죽었을 때 위에서 떨어지고, 빙글 흔들림
+  skull.visible = G.state === 'fail';
+  if (skull.visible) {
+    const t = G.stateTime, fall = Math.min(1, t / 0.4);
+    const bounce = fall < 1 ? (1 - fall) * 2.5 : Math.abs(Math.sin((t - 0.4) * 9)) * 0.12 * Math.max(0, 1 - (t - 0.4) * 2);
+    skull.position.set(t < 0.9 ? Math.sin(t * 70) * 0.02 : 0, 0.55 + bounce, -4);
+    skull.rotation.set(-0.1, Math.sin(t * 1.5) * 0.5, Math.sin(t * 2) * 0.05);
+    skullEyeMat.color.setRGB(0.4 + 0.6 * (0.5 + 0.5 * Math.sin(t * 6)), 0.05, 0.1);
+  }
+
+  if (G.state === 'intro') {
+    // 0초: "Prepare yourself" → 1.8초: "Round N" → 3.4초: GO → 3.9초: 시작
+    if (G.stateTime >= 1.8 && !G.saidRound) { G.saidRound = true; sayRound(G.round); }
+    if (G.stateTime >= 3.9) { G.saidRound = false; setState('play'); }
+  } else if (G.state === 'clear') {
+    if (G.stateTime >= 1.6) startRound(G.round + 1);
+  } else if (G.state === 'play') {
+    // 제한 시간
+    G.timeLeft -= dt;
+    G.playTime += dt;
+    if (G.timeLeft <= 0) { G.timeLeft = 0; failRound('time'); }
+    else {
+      // 위험 구간(5초 이하): 1초마다 '삑'
+      const sec = Math.ceil(G.timeLeft);
+      if (sec <= DANGER_SEC && sec < G.lastBeepSec) { G.lastBeepSec = sec; beep(sec <= 2 ? 1200 : 880); }
+
+      // 로봇: 공중 과녁이 모자라면 던지기 시작
+      const c = cfg();
+      G.throwCD -= dt;
+      const flying = G.targets.length + arms.filter(a => a.throwing && !a.released).length;
+      const free = arms.filter((a, i) => !a.throwing && (c.both || i === 0));
+      if (free.length && flying < c.count && G.throwCD <= 0) {
+        // 양팔이면 번갈아 가며
+        const arm = c.both ? (free.includes(arms[G.nextArm]) ? arms[G.nextArm] : free[0]) : throwArm;
+        G.nextArm = (arms.indexOf(arm) + 1) % 2;
+        arm.throwing = true; arm.t = 0; arm.released = false;
+        G.throwCD = c.gap;
+      }
+      for (const a of arms) {
+        if (!a.throwing) continue;
+        a.t += dt * c.arm;                            // 라운드가 오를수록 팔을 빨리 휘두름
+        if (!a.released && a.t >= RELEASE_AT) { a.released = true; throwTarget(a); }
+        if (a.t >= THROW_TIME) a.throwing = false;
+      }
+
+      // 과녁: 날아감(fly) → 멈춰 떠 있음(hold) → 떨어짐(fall)
+      for (const t of G.targets) {
+        t.age += dt;
+        const p = t.mesh.position, prev = p.clone();
+        if (t.age < t.fly) {
+          const k = t.age / t.fly, e = 1 - Math.pow(1 - k, 3);   // 처음엔 빠르고 도착할 땐 천천히
+          const a = t.p0.clone().lerp(t.ctrl, e), b = t.ctrl.clone().lerp(t.hover, e);
+          p.copy(a.lerp(b, e));                                   // 휘어지는 곡선
+          t.stage = 'fly';
+        } else if (t.age < t.life) {
+          p.copy(t.hover);
+          p.y += Math.sin((t.age - t.fly) * 6) * 0.05;            // 둥둥 떠 있음
+          t.stage = 'hold';
+        } else {
+          t.fallV -= 12 * dt;
+          p.y += t.fallV * dt;                                    // 시간 지나면 툭 떨어짐
+          t.stage = 'fall';
+        }
+        t.v.copy(p).sub(prev).divideScalar(Math.max(dt, 1e-4));   // 지금 속도 (확인 도구용)
+        t.mesh.scale.setScalar(Math.min(1, 0.3 + t.age / 0.25));  // 손을 떠나며 커짐
+        t.mesh.lookAt(camera.position);
+        t.mesh.rotateZ(G.clock * (t.stage === 'fly' ? 6 : 1));    // 날 땐 빨리, 멈추면 천천히 돔
+      }
+      const landed = G.targets.filter(t => t.mesh.position.y < t.r * 0.5 || t.age > t.life + 2);
+      for (const t of landed) { scene.remove(t.mesh); dust(t.mesh.position); }
+      G.targets = G.targets.filter(t => !landed.includes(t));
+    }
+  }
+
+  // 로봇 움직임: 숨 쉬듯 들썩, 라운드가 오를수록 옆으로 왔다 갔다, 머리는 나를 봄
+  const sway = G.state === 'play' || G.state === 'intro' ? cfg().sway : 0;
+  robot.position.x += (Math.sin(G.clock * 0.9) * sway - robot.position.x) * Math.min(1, dt * 3);
+  robot.position.y = Math.abs(Math.sin(G.clock * 2.2)) * 0.05;
+  robot.rotation.y = -robot.position.x * 0.04;
+  robotHead.lookAt(camera.position);
+  if (G.state !== 'play') for (const a of arms) a.throwing = false;   // 라운드가 끝나면 팔을 내림
+  for (const a of arms) {
+    const rest = a === otherArm ? Math.sin(G.clock * 2.2) * 0.08 : 0;
+    a.shoulder.rotation.x = a.throwing ? armAngle(a.t) : rest + (a.shoulder.rotation.x - rest) * (1 - Math.min(1, dt * 6));
+  }
+  // 얼굴: 평소 파랑(가끔 눈 깜빡), 이기면 초록, 지면 빨강
+  const blink = (G.clock % 3) < 0.12;
+  robotEyes.forEach(e => e.scale.y = blink ? 0.15 : 1);
+  setRobotFace(G.state === 'fail' ? 0xff3344 : (G.state === 'clear' || G.state === 'win') ? 0x5dff9a : 0x5ff0ff);
+  bulb.material.color.setHSL(0, 1, 0.35 + 0.25 * Math.max(0, Math.sin(G.clock * 6)));
+
+  // 과녁의 화면 위치 (2D 글자판·확인 도구가 씀)
+  camRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+  for (const t of G.targets) {
+    tmpV.copy(t.mesh.position).project(camera);
+    t.sx = (tmpV.x + 1) / 2 * W; t.sy = (1 - tmpV.y) / 2 * H;
+    tmpV.copy(t.mesh.position).addScaledVector(camRight, t.r * t.mesh.scale.x).project(camera);
+    t.sr = Math.abs((tmpV.x + 1) / 2 * W - t.sx);
+  }
+}
+
+// ════════════════════════════════════════════════════════════════
+//  2D 판 그리기 (글자·조준점·타이머·통계)
+// ════════════════════════════════════════════════════════════════
+function drawTargetTimers() {
+  for (const t of G.targets) {
+    if (t.stage === 'fall') continue;
+    const left = Math.max(0, 1 - t.age / t.life);
+    ctx.strokeStyle = left > 0.35 ? 'rgba(255,255,255,0.9)' : '#ffdd55';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(t.sx, t.sy, t.sr + 6, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * left); ctx.stroke();
+  }
+}
+
+function drawPopups() {
+  ctx.font = 'bold 20px Courier New'; ctx.textAlign = 'center';
+  for (const p of G.popups) { ctx.fillStyle = `rgba(255,221,85,${p.t / 0.6})`; ctx.fillText(p.text, p.x, p.y); }
+}
+
+// 조준점: 과녁 조준점 그림 + 초록 점
+function drawCrosshair() {
+  const { x, y } = G.mouse, s = 44;
+  ctx.save();
+  if (IMG.target.complete && IMG.target.naturalWidth) {
+    ctx.globalAlpha = 0.95;
+    ctx.drawImage(IMG.target, x - s / 2, y - s / 2, s, s);
+    ctx.globalAlpha = 1;
+  }
+  ctx.fillStyle = '#00ff88'; ctx.fillRect(x - 2, y - 2, 4, 4);
+  ctx.restore();
+}
+
+function drawMonitor(x, y, scale) {
+  if (!IMG.monitor.complete) return;
+  ctx.drawImage(IMG.monitor, G.monitorFrame * 21, 0, 21, 18, x, y, 21 * scale, 18 * scale);
+}
+
+function drawHUD() {
+  ctx.fillStyle = 'rgba(10,12,24,0.75)';
+  ctx.fillRect(0, 0, W, 50);
+  drawMonitor(10, 4, 2.3);                         // 얼굴 모니터 (진행자)
+  ctx.font = 'bold 20px Courier New'; ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffb84d';
+  ctx.fillText(`ROUND ${G.round}/${ROUNDS.length}`, 70, 32);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(`맞힘 ${G.hits}/${cfg().goal}`, 320, 32);
+  const acc = roundAcc();
+  ctx.fillStyle = acc < PASS_ACC ? '#ff5555' : '#9fe8ff';      // 기준 아래면 빨강
+  ctx.fillText(`명중률 ${acc}%`, 590, 32);
+  ctx.font = 'bold 12px Courier New'; ctx.fillStyle = '#9aa3c0';
+  ctx.fillText(`(${PASS_ACC}% 이상)`, 595, 46);
+  // 콤보 (3번 연속부터 보임)
+  if (G.state === 'play' && G.combo >= 3) {
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${20 + Math.min(10, G.combo)}px Courier New`;
+    ctx.fillStyle = '#000'; ctx.fillText(`COMBO ×${G.combo}`, W / 2 + 2, 82);
+    ctx.fillStyle = '#ffdd55'; ctx.fillText(`COMBO ×${G.combo}`, W / 2, 80);
+  }
+}
+
+// 시간 타이머 (총 왼쪽 옆)
+const TIMER_X = 450, TIMER_Y = H - 62, TIMER_R = 40;
+function drawTimer() {
+  const level = timerLevel();
+  const ratio = G.timeLeft / cfg().time;
+  const color = level === 'danger' ? '#ff4040' : level === 'warn' ? '#ffcc33' : '#5dff9a';
+  const live = G.state === 'play';
+  const pulse = live && level === 'danger' ? 1 + 0.08 * Math.max(0, Math.sin(G.clock * 12)) : 1;
+  ctx.save();
+  ctx.translate(TIMER_X, TIMER_Y);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#0b0d16';
+  ctx.beginPath(); ctx.arc(0, 0, TIMER_R + 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = level === 'danger' && live && Math.sin(G.clock * 12) > 0 ? '#3a0d12' : '#1a1e2e';
+  ctx.beginPath(); ctx.arc(0, 0, TIMER_R, 0, Math.PI * 2); ctx.fill();
+  ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.strokeStyle = '#2c3248';
+  ctx.beginPath(); ctx.arc(0, 0, TIMER_R - 6, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = color;
+  ctx.beginPath(); ctx.arc(0, 0, TIMER_R - 6, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ratio); ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color;
+  ctx.font = 'bold 24px Courier New';
+  ctx.fillText(G.timeLeft < 10 ? G.timeLeft.toFixed(1) : Math.ceil(G.timeLeft), 0, 8);
+  ctx.fillStyle = '#9aa3c0';
+  ctx.font = 'bold 11px Courier New';
+  ctx.fillText('TIME', 0, -16);
+  ctx.restore();
+
+  // 위험 표시: 경고 삼각형 + 글자
+  if (live && level !== 'ok' && (level === 'warn' || Math.sin(G.clock * 12) > -0.3)) {
+    const x = TIMER_X - 105, y = TIMER_Y;
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.moveTo(x, y - 22); ctx.lineTo(x + 22, y + 16); ctx.lineTo(x - 22, y + 16); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#0b0d16';
+    ctx.font = 'bold 24px Courier New'; ctx.textAlign = 'center';
+    ctx.fillText('!', x, y + 12);
+    ctx.fillStyle = color; ctx.font = 'bold 16px Courier New';
+    ctx.fillText(level === 'danger' ? 'DANGER' : 'HURRY', x, y + 36);
+    ctx.restore();
+  }
+}
+
+// 위험할 때 화면 가장자리가 빨갛게 번쩍임
+function drawDangerEdge() {
+  if (G.state !== 'play' || timerLevel() !== 'danger') return;
+  const a = 0.25 + 0.25 * Math.max(0, Math.sin(G.clock * 12));
+  const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, W * 0.65);
+  g.addColorStop(0, 'rgba(255,0,0,0)');
+  g.addColorStop(1, `rgba(255,30,30,${a})`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function bigText(main, sub, color = '#ffffff', cy = H / 2) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,10,20,0.55)';
+  ctx.fillRect(0, cy - 90, W, 170);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 64px Courier New';
+  ctx.fillStyle = '#000'; ctx.fillText(main, W / 2 + 4, cy + 4);
+  ctx.fillStyle = color;  ctx.fillText(main, W / 2, cy);
+  if (sub) { ctx.font = 'bold 22px Courier New'; ctx.fillStyle = '#ffffff'; ctx.fillText(sub, W / 2, cy + 48); }
+  ctx.restore();
+}
+
+function drawOverlay() {
+  const s = G.state, t = G.stateTime, c = cfg();
+  if (s === 'title') {
+    drawMonitor(W / 2 - 63, 48, 6);
+    bigText('과녁 사격 훈련장 3D', '클릭해서 시작', '#ffb84d');
+  } else if (s === 'intro') {
+    const sub = t < 1.8 ? 'GET READY'
+              : t < 3.4 ? `${c.time}초 안에 ${c.goal}개 · 명중률 ${PASS_ACC}% 이상`
+              : 'GO!';
+    bigText(`ROUND ${G.round}`, sub, '#ffb84d');
+  } else if (s === 'clear') {
+    bigText('ROUND CLEAR!', `다음 라운드: ROUND ${G.round + 1}`, '#7dff9a');
+  } else if (s === 'fail') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(8,10,20,0.6)';
+    ctx.fillRect(0, 280, W, 110);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 56px Courier New';
+    ctx.fillStyle = '#000';    ctx.fillText('MISSION FAILED', W / 2 + 4, 340);
+    ctx.fillStyle = '#ff4040'; ctx.fillText('MISSION FAILED', W / 2, 336);
+    ctx.font = 'bold 20px Courier New'; ctx.fillStyle = '#ffffff';
+    const why = G.failReason === 'acc'
+      ? `명중률 부족 (${roundAcc()}% < ${PASS_ACC}%)`
+      : `시간 초과 · 맞힘 ${G.hits}/${c.goal}`;
+    ctx.fillText(`${why} · 클릭해서 ROUND ${G.round} 다시`, W / 2, 374);
+    ctx.restore();
+  } else if (s === 'win') {
+    drawStats();
+  }
+}
+
+// 마지막 화면: VICTORY + 전체 통계
+function fmtSec(s) { return s === null || s === undefined ? '-' : s.toFixed(2) + '초'; }
+function drawStats() {
+  const flawless = G.rank === 'FLAWLESS VICTORY';
+  ctx.save();
+  ctx.fillStyle = 'rgba(11,13,24,0.94)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 52px Courier New';
+  ctx.fillStyle = '#000'; ctx.fillText(G.rank, W / 2 + 4, 74);
+  ctx.fillStyle = flawless ? '#ffdd55' : '#7dff9a'; ctx.fillText(G.rank, W / 2, 70);
+  drawMonitor(28, 22, 3);
+  drawMonitor(W - 28 - 63, 22, 3);
+  ctx.font = 'bold 16px Courier New'; ctx.fillStyle = '#9aa3c0';
+  ctx.fillText('— 전체 통계 —', W / 2, 108);
+
+  const cols = [120, 222, 312, 402, 505, 615, 705];   // 칸 가운데 x
+  const head = ['라운드', '맞힘', '쏜 수', '명중률', '걸린 시간', '평균 반응', '죽음'];
+  ctx.font = 'bold 16px Courier New'; ctx.fillStyle = '#ffb84d';
+  head.forEach((h, i) => ctx.fillText(h, cols[i], 145));
+  ctx.fillStyle = '#333a55'; ctx.fillRect(60, 155, W - 120, 2);
+  ctx.font = '16px Courier New';
+  ROUNDS.forEach((r, i) => {
+    const s = G.stats[i], y = 182 + i * 30;
+    const deaths = s ? s.tries - 1 : 0;
+    const row = s
+      ? [`ROUND ${i + 1}`, `${s.hits}/${r.goal}`, `${s.shots}`, `${s.shots ? Math.round(s.hits / s.shots * 100) : 0}%`, fmtSec(s.used), fmtSec(s.react), deaths ? `${deaths}번` : '-']
+      : [`ROUND ${i + 1}`, '-', '-', '-', '-', '-', '-'];
+    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.07)';
+    ctx.fillRect(60, y - 20, W - 120, 28);
+    row.forEach((v, j) => {
+      ctx.fillStyle = j === 6 && deaths ? '#ff6666' : '#ffffff';
+      ctx.fillText(v, cols[j], y);
+    });
+  });
+
+  const fails = G.tries.reduce((a, n) => a + Math.max(0, n - 1), 0);
+  const summary = [
+    ['전체 명중률', `${totalAcc()}%`, flawless ? '#ffdd55' : '#7dff9a'],
+    ['맞힘 / 쏜 수', `${G.totalHits} / ${G.totalShots}`, '#ffffff'],
+    ['총 플레이 시간', fmtSec(G.playTime), '#ffffff'],
+    ['가장 빠른 반응', fmtSec(G.bestReact), '#9fe8ff'],
+    ['최고 콤보', `×${G.bestCombo}`, '#ffdd55'],
+    ['죽은 횟수', `${fails}번`, fails ? '#ff6666' : '#7dff9a'],
+  ];
+  const bw = (W - 120) / summary.length;
+  summary.forEach(([label, value, color], i) => {
+    const x = 60 + i * bw;
+    ctx.fillStyle = '#151a2b'; ctx.fillRect(x + 4, 320, bw - 8, 80);
+    ctx.fillStyle = '#9aa3c0'; ctx.font = 'bold 12px Courier New';
+    ctx.fillText(label, x + bw / 2, 346);
+    ctx.fillStyle = color; ctx.font = 'bold 19px Courier New';
+    ctx.fillText(value, x + bw / 2, 380);
+  });
+
+  if (G.stateTime > 1.5 && Math.sin(G.clock * 4) > -0.4) {
+    ctx.fillStyle = '#ffffff'; ctx.font = 'bold 18px Courier New';
+    ctx.fillText('클릭해서 처음부터', W / 2, 450);
+  }
+  ctx.restore();
+}
+
+function draw2D() {
+  ctx.clearRect(0, 0, W, H);
+  if (G.state === 'fail') {                        // 죽으면 화면 가장자리부터 붉게 (가운데 해골은 잘 보이게)
+    const a = Math.min(0.6, G.stateTime * 1.5);
+    const g = ctx.createRadialGradient(W / 2, 170, 60, W / 2, H / 2, W * 0.6);
+    g.addColorStop(0, 'rgba(90,0,0,0)');
+    g.addColorStop(1, `rgba(90,0,0,${a})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (G.state === 'play') drawTargetTimers();
+  drawPopups();
+  drawDangerEdge();
+  if (G.state !== 'title') { drawTimer(); drawHUD(); }
+  drawOverlay();
+  drawCrosshair();
+}
+
+// ── 메인 루프 ───────────────────────────────────────────────────
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  update(dt);
+  renderer.render(scene, camera);
+  draw2D();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
